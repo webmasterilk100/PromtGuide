@@ -15,7 +15,8 @@ jobs:
         shell: python
         run: |
           import urllib.parse, urllib.request, os, base64, re
-          u=urllib.parse.urlsplit(os.environ['URL'].strip())
+          raw=os.environ['URL'].strip().removeprefix('export ').strip().removeprefix('CLOUDINARY_URL=').strip().strip(chr(34)+chr(39))
+          u=urllib.parse.urlsplit(raw)
           assert re.fullmatch('[a-zA-Z0-9_-]+',u.hostname or '') and u.username and u.password, 'Cloudinary configuration missing'
           token=base64.b64encode((urllib.parse.unquote(u.username)+':'+urllib.parse.unquote(u.password)).encode()).decode()
           req=urllib.request.Request('https://api.cloudinary.com/v1_1/'+u.hostname+'/ping',headers={'Authorization':'Basic '+token})
