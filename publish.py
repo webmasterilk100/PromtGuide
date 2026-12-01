@@ -54,7 +54,7 @@ def schedule():
         channels[service] = ch["id"]
     failures=[]
     for path in sorted(Path(".").glob("????-??-??-??.json")):
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}-(08|18|20)",path.stem):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}-(19|21)",path.stem):
             continue
         due = dt.datetime.strptime(path.stem,"%Y-%m-%d-%H").replace(tzinfo=TZ)
         if not now < due < now+dt.timedelta(days=2):
