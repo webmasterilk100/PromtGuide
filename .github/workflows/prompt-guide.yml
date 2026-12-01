@@ -1,0 +1,40 @@
+name: Verify Buffer and Cloudinary
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/prompt-guide.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Cloudinary read-only ping
+        env:
+          URL: ${{ secrets.CLOUDINARY_URL }}
+        shell: python
+        run: |
+          import urllib.parse, urllib.request, os, base64, re
+          u=urllib.parse.urlsplit(os.environ['URL'].strip())
+          assert re.fullmatch('[a-zA-Z0-9_-]+',u.hostname or '') and u.username and u.password, 'Cloudinary configuration missing'
+          token=base64.b64encode((urllib.parse.unquote(u.username)+':'+urllib.parse.unquote(u.password)).encode()).decode()
+          req=urllib.request.Request('https://api.cloudinary.com/v1_1/'+u.hostname+'/ping',headers={'Authorization':'Basic '+token})
+          with urllib.request.urlopen(req,timeout=20) as res: print('Cloudinary',res.status)
+      - name: Inspect Buffer channel availability
+        if: always()
+        env:
+          KEY: ${{ secrets.BUFFER_API_KEY }}
+        shell: python
+        run: |
+          import os,json,urllib.request
+          def query(q):
+              req=urllib.request.Request('https://api.buffer.com',data=json.dumps({'query':q}).encode(),headers={'Authorization':'Bearer '+os.environ['KEY'].strip(),'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=25) as res: result=json.load(res)
+              if result.get('errors'): raise RuntimeError([e['message'] for e in result['errors']])
+              return result['data']
+          orgs=query('{account{organizations{id ownerEmail}}}')['account']['organizations']
+          org,=[o for o in orgs if (o.get('ownerEmail') or '').lower()==os.environ['GITHUB_REPOSITORY_OWNER'].lower()+'@gmail.com']
+          channels=query('{channels(input:{organizationId:'+json.dumps(org['id'])+',filter:{isLocked:false}}){service isQueuePaused}}')['channels']
+          for s in ['instagram','youtube','tiktok']:
+              assert sum(c['service'].lower()==s and not c['isQueuePaused'] for c in channels)==1, s+' unavailable'
+              print(s+' ready')
