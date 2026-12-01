@@ -1,41 +1,25 @@
-name: Verify Buffer and Cloudinary
+name: Prompt Guide publishing
 on:
   workflow_dispatch:
   push:
-    paths: ['.github/workflows/prompt-guide.yml']
-permissions: {}
+    branches: [main]
+    paths:
+      - '*.json'
+      - 'publish.py'
+      - '.github/workflows/prompt-guide.yml'
+permissions:
+  contents: read
+concurrency:
+  group: prompt-guide-publishing
+  cancel-in-progress: false
 jobs:
-  verify:
+  schedule:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 15
     steps:
-      - name: Cloudinary read-only ping
+      - uses: actions/checkout@v4
+      - name: Schedule approved videos on Instagram, TikTok and YouTube
         env:
-          URL: ${{ secrets.CLOUDINARY_URL }}
-        shell: python
-        run: |
-          import urllib.parse, urllib.request, os, base64, re
-          raw=os.environ['URL'].strip().removeprefix('export ').strip().removeprefix('CLOUDINARY_URL=').strip().strip(chr(34)+chr(39))
-          u=urllib.parse.urlsplit(raw)
-          assert re.fullmatch('[a-zA-Z0-9_-]+',u.hostname or '') and u.username and u.password, 'Cloudinary configuration missing'
-          token=base64.b64encode((urllib.parse.unquote(u.username)+':'+urllib.parse.unquote(u.password)).encode()).decode()
-          req=urllib.request.Request('https://api.cloudinary.com/v1_1/'+u.hostname+'/ping',headers={'Authorization':'Basic '+token})
-          with urllib.request.urlopen(req,timeout=20) as res: print('Cloudinary',res.status)
-      - name: Inspect Buffer channel availability
-        if: always()
-        env:
-          KEY: ${{ secrets.BUFFER_API_KEY }}
-        shell: python
-        run: |
-          import os,json,urllib.request
-          def query(q):
-              req=urllib.request.Request('https://api.buffer.com',data=json.dumps({'query':q}).encode(),headers={'Authorization':'Bearer '+os.environ['KEY'].strip(),'Content-Type':'application/json'})
-              with urllib.request.urlopen(req,timeout=25) as res: result=json.load(res)
-              if result.get('errors'): raise RuntimeError([e['message'] for e in result['errors']])
-              return result['data']
-          orgs=query('{account{organizations{id ownerEmail}}}')['account']['organizations']
-          org,=[o for o in orgs if (o.get('ownerEmail') or '').lower()==os.environ['GITHUB_REPOSITORY_OWNER'].lower()+'@gmail.com']
-          channels=query('{channels(input:{organizationId:'+json.dumps(org['id'])+',filter:{isLocked:false}}){service isQueuePaused}}')['channels']
-          for s in ['instagram','youtube','tiktok']:
-              assert sum(c['service'].lower()==s and not c['isQueuePaused'] for c in channels)==1, s+' unavailable'
-              print(s+' ready')
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+        run: python3 publish.py
