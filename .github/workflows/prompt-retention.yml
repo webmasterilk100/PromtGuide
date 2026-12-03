@@ -1,0 +1,178 @@
+name: Prompt Guide Cloudinary retention
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/prompt-retention.yml']
+permissions:
+  contents: read
+concurrency:
+  group: prompt-guide-publishing
+  cancel-in-progress: false
+jobs:
+  retention:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install cloudinary
+      - run: |
+          cat > retain_prompts.py <<'PYTHON_RETENTION'
+          import argparse
+          import hashlib
+          import json
+          import os
+          import re
+          from collections import Counter, defaultdict
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from zoneinfo import ZoneInfo
+          
+          import cloudinary.api
+          import cloudinary.uploader
+          from cloudinary.exceptions import NotFound
+          from publish import SERVICES, query as buffer
+          
+          ZONE = ZoneInfo("Europe/Istanbul")
+          STATUSES = ["draft", "needs_approval", "scheduled", "sending", "sent", "error"]
+          POSTS = """
+          query($input: PostsInput!, $after: String) {
+            posts(input: $input, first: 50, after: $after) {
+              edges { node { id channelId status sentAt assets { source } } }
+              pageInfo { endCursor hasNextPage }
+            }
+          }
+          """
+          
+          
+          def prompt_workspace():
+              organizations = buffer("{ account { organizations { id ownerEmail } } }")["account"]["organizations"]
+              org, = [item["id"] for item in organizations
+                      if (item.get("ownerEmail") or "").lower() == "webmasterilk100@gmail.com"]
+              channels = buffer("{ channels(input: {organizationId: " + json.dumps(org) +
+                                "}) { id service } }")["channels"]
+              selected = [item for item in channels if item["service"] in SERVICES]
+              if Counter(item["service"] for item in selected) != Counter(SERVICES):
+                  raise RuntimeError("The Prompt Guide Buffer channels could not be verified")
+              return org, {item["id"] for item in selected}
+          
+          
+          def post_index(org):
+              by_url = defaultdict(list)
+              cursor = None
+              while True:
+                  page = buffer(POSTS, {
+                      "input": {"organizationId": org, "filter": {"status": STATUSES}},
+                      "after": cursor,
+                  })["posts"]
+                  for edge in page["edges"]:
+                      post = edge["node"]
+                      for source in {item.get("source") for item in post.get("assets") or []} - {None}:
+                          by_url[source].append(post)
+                  if not page["pageInfo"]["hasNextPage"]:
+                      return by_url
+                  next_cursor = page["pageInfo"]["endCursor"]
+                  if not next_cursor or next_cursor == cursor:
+                      raise RuntimeError("Incomplete Buffer pagination")
+                  cursor = next_cursor
+          
+          
+          def publication_time(posts, expected_ids, now):
+              if Counter(post["channelId"] for post in posts) != Counter(expected_ids):
+                  return None
+              if any(post["status"] != "sent" or not post.get("sentAt") for post in posts):
+                  return None
+              times = [datetime.fromisoformat(post["sentAt"].replace("Z", "+00:00")) for post in posts]
+              if any(stamp.utcoffset() is None or stamp > now for stamp in times):
+                  return None
+              return max(times).astimezone(timezone.utc)
+          
+          
+          def exact_asset(post_url, asset, prefix, cloud):
+              url = urlsplit(post_url)
+              return (url.scheme == "https" and url.netloc == "res.cloudinary.com"
+                      and not url.query and not url.fragment
+                      and url.path == f"/{cloud}/video/upload/v{asset.get('version')}/{prefix}.mp4"
+                      and asset.get("public_id") == prefix and asset.get("resource_type") == "video"
+                      and asset.get("type") == "upload" and asset.get("secure_url") == post_url)
+          
+          
+          def main(apply):
+              now = datetime.now(ZONE)
+              checkpoint = now.replace(hour=6, minute=0, second=0, microsecond=0)
+              if now < checkpoint:
+                  checkpoint -= timedelta(days=1)
+                  apply = False
+              cutoff = checkpoint.astimezone(timezone.utc) - timedelta(days=10)
+              org, expected_ids = prompt_workspace()
+              posts = post_index(org)
+              raw = os.environ['CLOUDINARY_URL'].strip().removeprefix('export ').strip()
+              raw = raw.removeprefix('CLOUDINARY_URL=').strip().strip(chr(34) + chr(39))
+              connection = urlsplit(raw)
+              from urllib.parse import unquote
+              if connection.scheme != 'cloudinary' or not all((connection.hostname, connection.username, connection.password)):
+                  raise RuntimeError('The Prompt Guide Cloudinary connection is invalid')
+              cloudinary.config(cloud_name=connection.hostname, api_key=unquote(connection.username),
+                                api_secret=unquote(connection.password), secure=True)
+              cloud = connection.hostname
+              if not cloud:
+                  raise RuntimeError("Cloudinary Prompt Guide connection is missing")
+              videos = [path for path in sorted(Path(".").glob("????-??-??-??.mp4"))
+                        if re.fullmatch(r"\d{4}-\d{2}-\d{2}-\d{2}", path.stem)]
+              print(f"Prompt Guide workspace verified; reviewing {len(videos)} videos; apply={apply}")
+              for path in videos:
+                  slug = path.stem
+                  with path.open("rb") as video:
+                      digest = hashlib.file_digest(video, "sha256").hexdigest()[:16]
+                  public_id = f"prompt-guide/{slug}-{digest}"
+                  suffix = f"/{public_id}.mp4"
+                  urls = [url for url in posts if urlsplit(url).path.endswith(suffix)]
+                  if len(urls) != 1:
+                      print(f"{slug}: kept; unique Buffer media URL unavailable")
+                      continue
+                  media_url = urls[0]
+                  latest = publication_time(posts[media_url], expected_ids, now)
+                  if latest is None:
+                      print(f"{slug}: kept; three actual publications not verified")
+                      continue
+                  try:
+                      asset = cloudinary.api.resource(public_id, resource_type="video", type="upload")
+                  except NotFound:
+                      print(f"{slug}: Cloudinary copy already absent")
+                      continue
+                  if not exact_asset(media_url, asset, public_id, cloud):
+                      print(f"{slug}: kept; asset identity or version did not match")
+                      continue
+                  print(f"{slug}: three posts verified; latest actual publication {latest.isoformat()}")
+                  if latest > cutoff or not apply:
+                      print(f"{slug}: kept; retention period or dry-run")
+                      continue
+                  result = cloudinary.uploader.destroy(public_id, resource_type="video", type="upload",
+                                                      invalidate=True)
+                  if result.get("result") != "ok":
+                      raise RuntimeError(f"{slug}: Cloudinary did not confirm removal")
+                  print(f"{slug}: matching Cloudinary video copy removed")
+          
+          
+          if __name__ == "__main__":
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--apply", action="store_true")
+              main(parser.parse_args().apply)
+          PYTHON_RETENTION
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            python retain_prompts.py --apply
+          else
+            python retain_prompts.py
+          fi
+        env:
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+
