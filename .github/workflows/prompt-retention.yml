@@ -114,7 +114,7 @@ jobs:
               cutoff = checkpoint.astimezone(timezone.utc) - timedelta(days=10)
               org, expected_ids = prompt_workspace()
               posts = post_index(org)
-              raw = os.environ['CLOUDINARY_URL'].strip().removeprefix('export ').strip()
+              raw = os.environ['PROMPT_CLOUDINARY_URL'].strip().removeprefix('export ').strip()
               raw = raw.removeprefix('CLOUDINARY_URL=').strip().strip(chr(34) + chr(39))
               connection = urlsplit(raw)
               from urllib.parse import unquote
@@ -173,6 +173,6 @@ jobs:
             python retain_prompts.py
           fi
         env:
-          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+          PROMPT_CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
 
