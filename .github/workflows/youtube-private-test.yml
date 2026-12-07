@@ -1,0 +1,97 @@
+name: PromtGuide YouTube private upload test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: promtguide-youtube-private-test
+  cancel-in-progress: false
+
+jobs:
+  private_upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Build a Shorts test clip from the published PromtGuide poster
+        run: |
+          curl --fail --silent --show-error --retry 2 \
+            https://webmasterilk100.github.io/PromtGuide/film-gecesi.webp -o poster.webp
+          ffmpeg -hide_banner -loglevel error -loop 1 -framerate 30 -i poster.webp \
+            -t 10 -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p" \
+            -an -c:v libx264 -preset fast -movflags +faststart test-short.mp4
+      - name: Verify the channel and upload privately
+        env:
+          PROMTGUIDE_YOUTUBE_OAUTH_JSON: ${{ secrets.PROMTGUIDE_YOUTUBE_OAUTH_JSON }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+
+          api = "https://www.googleapis.com/youtube/v3"
+          title = "Garfield ile Film Gecesi | PromtGuide (gizli test)"
+
+          def send(request):
+              try:
+                  with urlopen(request, timeout=45) as response:
+                      payload = response.read()
+                      return (json.loads(payload) if payload else {}), response.headers
+              except HTTPError as exc:
+                  raise SystemExit(f"Google API isteği başarısız (HTTP {exc.code}).") from None
+
+          def get(endpoint, **query):
+              return send(Request(api + "/" + endpoint + "?" + urlencode(query), headers=auth))[0]
+
+          raw = os.environ.get("PROMTGUIDE_YOUTUBE_OAUTH_JSON")
+          if not raw:
+              raise SystemExit("PROMTGUIDE_YOUTUBE_OAUTH_JSON repository secret eksik.")
+          try:
+              settings = json.loads(raw)
+              refresh = {name: settings[name] for name in ("client_id", "client_secret", "refresh_token")}
+              expected_id = settings["channel_id"]
+          except (ValueError, KeyError, TypeError):
+              raise SystemExit("OAuth secret JSON biçimi geçersiz.") from None
+          refresh["grant_type"] = "refresh_token"
+          token, _ = send(Request("https://oauth2.googleapis.com/token", data=urlencode(refresh).encode()))
+          auth = {"Authorization": "Bearer " + token["access_token"]}
+          by_handle = get("channels", part="id", forHandle="@PromtGuide-n7b")["items"]
+          by_owner = get("channels", part="id,contentDetails", mine="true")["items"]
+          if [c["id"] for c in by_handle] != [expected_id] or [c["id"] for c in by_owner] != [expected_id]:
+              raise SystemExit("OAuth kanalı @PromtGuide-n7b ile eşleşmedi.")
+
+          uploads = by_owner[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+          recent = get("playlistItems", part="snippet,contentDetails", playlistId=uploads, maxResults=50)["items"]
+          for entry in recent:
+              if entry["snippet"]["title"] == title:
+                  print("Gizli test daha önce yüklenmiş: " + entry["contentDetails"]["videoId"])
+                  raise SystemExit(0)
+
+          video = Path("test-short.mp4").read_bytes()
+          metadata = {
+              "snippet": {"title": title, "description": "PromtGuide YouTube Shorts bağlantı denemesi.", "categoryId": "22"},
+              "status": {"privacyStatus": "private", "selfDeclaredMadeForKids": False, "containsSyntheticMedia": True},
+          }
+          _, headers = send(Request(
+              "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status&notifySubscribers=false",
+              data=json.dumps(metadata).encode(), method="POST",
+              headers={**auth, "Content-Type": "application/json", "X-Upload-Content-Type": "video/mp4",
+                       "X-Upload-Content-Length": str(len(video))},
+          ))
+          location = headers.get("Location", "")
+          destination = urlsplit(location)
+          if destination.scheme != "https" or destination.hostname != "www.googleapis.com":
+              raise SystemExit("Google'dan beklenen yükleme adresi dönmedi.")
+          uploaded, _ = send(Request(
+              location, data=video, method="PUT",
+              headers={**auth, "Content-Type": "video/mp4", "Content-Range": f"bytes 0-{len(video)-1}/{len(video)}"},
+          ))
+          status = get("videos", part="snippet,status", id=uploaded["id"])["items"]
+          if len(status) != 1 or status[0]["snippet"]["channelId"] != expected_id or status[0]["status"]["privacyStatus"] != "private":
+              raise SystemExit("Yükleme yapıldı, ancak özel görünürlük veya kanal doğrulanamadı.")
+          print("Gizli yükleme doğrulandı: https://www.youtube.com/watch?v=" + uploaded["id"])
+          PY
