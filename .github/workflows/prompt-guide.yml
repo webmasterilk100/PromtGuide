@@ -5,8 +5,9 @@ on:
     branches: [main]
     paths:
       - '*.json'
-      - 'publish.py'
-      - '.github/workflows/prompt-guide.yml'
+      - '*.jpg'
+      - '*.jpeg'
+      - '*.png'
 permissions:
   contents: read
 concurrency:
@@ -18,8 +19,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Schedule approved videos on Instagram, TikTok and YouTube
+      - name: Schedule approved photos on Instagram, TikTok and Facebook
         env:
           CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
         run: python3 publish.py
+
