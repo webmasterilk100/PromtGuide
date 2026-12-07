@@ -13,7 +13,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Europe/Istanbul")
-SERVICES = ("instagram", "tiktok", "youtube")
+CHANNELS = {
+    "instagram": "6b0eb47b8541f09ecb07e015",
+    "tiktok": "6b0eb4a78541f09ecb07e14c",
+    "facebook": "6b166b4a5ead0a865d419420",
+}
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 
 def query(document, variables=None):
     body = json.dumps({"query": document, "variables": variables or {}}).encode()
@@ -36,11 +41,32 @@ def upload(path):
     args = ["curl","--silent","--show-error","--fail","--max-time","120","-F","file=@"+str(path)]
     for k,v in dict(params, api_key=urllib.parse.unquote(u.username), signature=signature).items():
         args.extend(["--form-string", k+"="+v])
-    args.append("https://api.cloudinary.com/v1_1/"+u.hostname+"/video/upload")
+    args.append("https://api.cloudinary.com/v1_1/"+u.hostname+"/image/upload")
     proc = subprocess.run(args, capture_output=True)
     if proc.returncode:
         raise RuntimeError("Cloudinary upload failed; curl status "+str(proc.returncode))
     return json.loads(proc.stdout)["secure_url"]
+
+def buffer_image(path, organization_id):
+    payload = {"url": upload(path), "metadata": {"name": path.name, "organizationId": organization_id}}
+    request = urllib.request.Request("https://uploads.buffer.com/uploads/url", data=json.dumps(payload).encode(), headers={
+        "Authorization": "Bearer " + os.environ["BUFFER_API_KEY"].strip(),
+        "Content-Type": "application/json",
+        "Prefer": "wait=60",
+    })
+    with urllib.request.urlopen(request, timeout=90) as response:
+        asset = json.load(response)
+    for delay in (5, 10, 20, 40, 60):
+        if asset["status"] != "processing":
+            break
+        time.sleep(delay)
+        filters = "organizationId:" + json.dumps(organization_id) + ",ids:[" + json.dumps(asset["id"]) + "]"
+        rows = query("{assets(input:{" + filters + "}){edges{node{id status}}}}")["assets"]["edges"]
+        asset = rows[0]["node"]
+    if asset["status"] != "ready":
+        raise RuntimeError("Buffer image unavailable: " + asset["status"])
+    return asset["id"]
+
 
 def audit_queue(now, oid, channels):
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -81,7 +107,7 @@ def audit_media():
     token = base64.b64encode(credentials.encode()).decode()
     params = {"prefix": "prompt-guide/", "max_results": 100}
     while True:
-        url = "https://api.cloudinary.com/v1_1/" + u.hostname + "/resources/video/upload?" + urllib.parse.urlencode(params)
+        url = "https://api.cloudinary.com/v1_1/" + u.hostname + "/resources/image/upload?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={"Authorization": "Basic " + token})
         with urllib.request.urlopen(req, timeout=20) as response:
             page = json.load(response)
@@ -89,10 +115,10 @@ def audit_media():
             pid = item["public_id"]
             match = re.fullmatch(r"prompt-guide/(\d{4}-\d{2}-\d{2}-\d{2})-([0-9a-f]{16})", pid)
             if not match:
-                print("Media retained: unrecognized project video ID")
+                print("Media retained: unrecognized project image ID")
                 continue
-            path = Path(match[1] + ".mp4")
-            ok = path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()[:16] == match[2]
+            paths = [Path(match[1] + suffix) for suffix in IMAGE_SUFFIXES]
+            ok = any(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()[:16] == match[2] for path in paths)
             print("Media inventory", pid, "matches repository:", ok)
         if not page.get("next_cursor"):
             break
@@ -106,8 +132,8 @@ def schedule():
     oid = json.dumps(org["id"])
     rows = query("{channels(input:{organizationId:"+oid+", filter:{isLocked:false}}){id service type isQueuePaused}}")["channels"]
     channels = {}
-    for service in SERVICES:
-        ch, = [r for r in rows if r["service"].lower()==service and not r["isQueuePaused"]]
+    for service, expected_id in CHANNELS.items():
+        ch, = [r for r in rows if r["id"] == expected_id and r["service"].lower()==service and not r["isQueuePaused"]]
         channels[service] = ch["id"]
     conflicts = audit_queue(now, oid, channels)
     try:
@@ -121,11 +147,18 @@ def schedule():
         due = dt.datetime.strptime(path.stem,"%Y-%m-%d-%H").replace(tzinfo=TZ)
         if not now < due < now+dt.timedelta(days=2):
             continue
+        images = [path.with_suffix(suffix) for suffix in IMAGE_SUFFIXES if path.with_suffix(suffix).is_file()]
+        if not images:
+            if path.with_suffix(".mp4").is_file():
+                continue
+            raise ValueError(f"Missing image for {path.stem}")
+        if len(images) != 1:
+            raise ValueError(f"Ambiguous image package for {path.stem}")
         stamp=due.astimezone(dt.timezone.utc).isoformat().replace("+00:00","Z")
         data=json.loads(path.read_text())
         caption=data["title"]+"\n\n"+data["intro"]+"\n\n"+data["prompt"]
         posts=query("{posts(first:100,input:{organizationId:"+oid+",filter:{dueAt:{start:"+json.dumps(stamp)+",end:"+json.dumps(stamp)+"}}}){edges{node{id text status dueAt channelId}}}}")["posts"]["edges"]
-        url=None
+        asset_id=None
         for service, cid in channels.items():
             try:
                 if (due.date(), service) in conflicts:
@@ -136,10 +169,20 @@ def schedule():
                         raise ValueError("Slot occupied or unavailable")
                     print(path.stem,service,"already",existing[0]["status"])
                     continue
-                if url is None:
-                    url=upload(path.with_suffix(".mp4"))
-                meta={"instagram":{"type":"reel","shouldShareToFeed":True,"isAiGenerated":True},"tiktok":{"isAiGenerated":True},"youtube":{"title":data["title"],"categoryId":"26","isAiGenerated":True}}
-                post={"channelId":cid,"text":caption,"assets":[{"video":{"url":url}}],"schedulingType":"automatic","mode":"customScheduled","dueAt":stamp,"metadata":{service:meta[service]}}
+                if asset_id is None:
+                    asset_id = buffer_image(images[0], org["id"])
+                post = {
+                    "channelId": cid,
+                    "text": caption,
+                    "assets": [{"image": {"id": asset_id}}],
+                    "schedulingType": "automatic",
+                    "mode": "customScheduled",
+                    "dueAt": stamp,
+                }
+                if service == "instagram":
+                    post["metadata"] = {"instagram": {"type": "post", "isAiGenerated": True}}
+                elif service == "facebook":
+                    post["metadata"] = {"facebook": {"type": "post"}}
                 result=query("mutation($input:CreatePostInput!){createPost(input:$input){... on PostActionSuccess{post{id status dueAt}} ... on MutationError{message}}}",{"input":post})["createPost"]
                 if "post" not in result: raise RuntimeError(result.get("message","Buffer rejected post"))
                 saved=result["post"]
@@ -154,3 +197,4 @@ def schedule():
 
 if __name__=="__main__":
     schedule()
+
