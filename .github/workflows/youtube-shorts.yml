@@ -1,0 +1,138 @@
+name: PromtGuide YouTube Shorts
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'shorts/*.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promtguide-youtube-daily
+  cancel-in-progress: false
+
+jobs:
+  schedule:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Schedule the approved Shorts on the verified channel
+        env:
+          PROMTGUIDE_YOUTUBE_OAUTH_JSON: ${{ secrets.PROMTGUIDE_YOUTUBE_OAUTH_JSON }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, time, timezone
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          api = "https://www.googleapis.com/youtube/v3"
+          local_time = datetime.now(ZoneInfo("Europe/Istanbul"))
+          day = local_time.date()
+          when = datetime.combine(day, time(19), local_time.tzinfo)
+          package = Path("shorts") / day.isoformat()
+          manifest = package.with_suffix(".json")
+          if not manifest.is_file():
+              print(f"{day} için YouTube Shorts paketi yok.")
+              raise SystemExit(0)
+          if local_time >= when:
+              raise SystemExit(f"{day} 19.00 Türkiye saati geçti.")
+
+          data = json.loads(manifest.read_text())
+          title, description = data["title"].strip(), data["description"].strip()
+          if not title or len(title) > 100 or len(description.encode()) > 5000:
+              raise SystemExit("YouTube başlığı veya açıklaması geçersiz.")
+          video = package.with_suffix(".mp4").read_bytes()
+          if not video or hashlib.sha256(video).hexdigest() != data["sha256"]:
+              raise SystemExit("MP4 dosyası manifest ile eşleşmedi.")
+          stamp = when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+          marker = f"promtguide-short-{day}"
+
+          def send(request):
+              try:
+                  with urlopen(request, timeout=65) as response:
+                      payload = response.read()
+                      return (json.loads(payload) if payload else {}), response.headers
+              except HTTPError as exc:
+                  raise SystemExit(f"Google API isteği başarısız (HTTP {exc.code}).") from None
+
+          def get(endpoint, **query):
+              return send(Request(api + "/" + endpoint + "?" + urlencode(query), headers=auth))[0]
+
+          raw = os.environ.get("PROMTGUIDE_YOUTUBE_OAUTH_JSON")
+          if not raw:
+              raise SystemExit("PROMTGUIDE_YOUTUBE_OAUTH_JSON repository secret eksik.")
+          try:
+              settings = json.loads(raw)
+              refresh = {name: settings[name] for name in ("client_id", "client_secret", "refresh_token")}
+              expected_id = settings["channel_id"]
+          except (ValueError, KeyError, TypeError):
+              raise SystemExit("OAuth secret JSON biçimi geçersiz.") from None
+          refresh["grant_type"] = "refresh_token"
+          token, _ = send(Request("https://oauth2.googleapis.com/token", data=urlencode(refresh).encode()))
+          auth = {"Authorization": "Bearer " + token["access_token"]}
+          by_handle = get("channels", part="id", forHandle="@PromtGuide-n7b")["items"]
+          by_owner = get("channels", part="id,contentDetails", mine="true")["items"]
+          if [c["id"] for c in by_handle] != [expected_id] or [c["id"] for c in by_owner] != [expected_id]:
+              raise SystemExit("OAuth kanalı @PromtGuide-n7b ile eşleşmedi.")
+
+          def confirm(entry):
+              status = entry["status"]
+              timestamp = status.get("publishAt", "")
+              if (entry["snippet"]["channelId"] != expected_id or
+                  status["privacyStatus"] != "private" or
+                  not timestamp or datetime.fromisoformat(timestamp.replace("Z", "+00:00")) != when):
+                  raise SystemExit("YouTube kanalını, gizli durumunu veya 19.00 yayın saatini doğrulayamadı.")
+              link = "https://www.youtube.com/watch?v=" + entry["id"]
+              print(f"Yayın zamanlandı: {day} 19.00 Europe/Istanbul — {link}")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+                  print(f"**{day} 19.00 Türkiye saati** · [YouTube Shorts]({link})", file=output)
+
+          uploads = by_owner[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+          recent = get("playlistItems", part="contentDetails", playlistId=uploads, maxResults=50)["items"]
+          ids = [entry["contentDetails"]["videoId"] for entry in recent]
+          if ids:
+              listing = get("videos", part="snippet,status", id=",".join(ids))["items"]
+              for entry in listing:
+                  if marker in entry["snippet"].get("tags", []):
+                      confirm(entry)
+                      raise SystemExit(0)
+
+          metadata = {
+              "snippet": {"title": title, "description": description, "categoryId": "22",
+                          "tags": ["HerKaredeSen", "PromtGuide", marker]},
+              "status": {"privacyStatus": "private", "publishAt": stamp, "selfDeclaredMadeForKids": False,
+                         "containsSyntheticMedia": True},
+          }
+          if datetime.now(timezone.utc) >= when:
+              raise SystemExit("Yayın saati geçti.")
+          _, headers = send(Request(
+              "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status&notifySubscribers=false",
+              data=json.dumps(metadata).encode(), method="POST",
+              headers={**auth, "Content-Type": "application/json", "X-Upload-Content-Type": "video/mp4",
+                       "X-Upload-Content-Length": str(len(video))},
+          ))
+          location = headers.get("Location", "")
+          destination = urlsplit(location)
+          if destination.scheme != "https" or destination.hostname != "www.googleapis.com":
+              raise SystemExit("Google'dan beklenen yükleme adresi dönmedi.")
+          if datetime.now(timezone.utc) >= when:
+              raise SystemExit("Yayın saati yüklemeden önce geçti.")
+          uploaded, _ = send(Request(
+              location, data=video, method="PUT",
+              headers={**auth, "Content-Type": "video/mp4", "Content-Range": f"bytes 0-{len(video)-1}/{len(video)}"},
+          ))
+          result = get("videos", part="snippet,status", id=uploaded["id"])["items"]
+          if len(result) != 1:
+              raise SystemExit("Yükleme tamamlandı ama YouTube kayıt durumunu doğrulayamadı.")
+          confirm(result[0])
+          PY
