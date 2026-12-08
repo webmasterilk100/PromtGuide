@@ -6,11 +6,11 @@ loadButton.addEventListener("click", () => {
   loadButton.disabled = true;
   const embed = document.createElement("blockquote");
   embed.className = "instagram-media";
-  embed.dataset.instgrmPermalink = "https://www.instagram.com/promtguide.tr/?utm_source=ig_embed";
+  embed.dataset.instgrmPermalink = "https://www.instagram.com/promptguide.tr/?utm_source=ig_embed";
   embed.dataset.instgrmVersion = "14";
   const fallback = document.createElement("a");
-  fallback.href = "https://www.instagram.com/promtguide.tr/";
-  fallback.textContent = english ? "@promtguide.tr on Instagram" : "@promtguide.tr Instagram’da";
+  fallback.href = "https://www.instagram.com/promptguide.tr/";
+  fallback.textContent = english ? "@promptguide.tr on Instagram" : "@promptguide.tr Instagram’da";
   embed.append(fallback);
   preview.append(embed);
   const script = document.createElement("script");
